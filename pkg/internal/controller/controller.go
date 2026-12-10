@@ -25,6 +25,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
@@ -87,7 +90,10 @@ type Controller[request comparable] struct {
 	// or for example when a watch is started.
 	// Note: LogConstructor has to be able to handle nil requests as we are also using it
 	// outside the context of a reconciliation.
-	LogConstructor func(request *request) logr.Logger
+	LogConstructor func(ctx context.Context, request *request) logr.Logger
+
+	// Tracer creates a span for each reconciliation.
+	Tracer trace.Tracer
 
 	// RecoverPanic indicates whether the panic caused by reconcile should be recovered.
 	// Defaults to true.
@@ -98,9 +104,29 @@ type Controller[request comparable] struct {
 }
 
 // Reconcile implements reconcile.Reconciler.
-func (c *Controller[request]) Reconcile(ctx context.Context, req request) (_ reconcile.Result, err error) {
+func (c *Controller[request]) Reconcile(ctx context.Context, req request) (reconcile.Result, error) {
+	ctx, span := c.startReconcileSpan(ctx)
+	defer span.End()
+	ctx = logf.IntoContext(ctx, c.LogConstructor(ctx, &req))
+	return c.reconcile(ctx, req, span)
+}
+
+func (c *Controller[request]) startReconcileSpan(ctx context.Context) (context.Context, trace.Span) {
+	ctx, span := c.Tracer.Start(ctx, "controller.reconcile", trace.WithAttributes(
+		attribute.String("controller.name", c.Name),
+	))
+	if id := ReconcileIDFromContext(ctx); id != "" {
+		span.SetAttributes(attribute.String("controller.reconcile.id", string(id)))
+	}
+	return ctx, span
+}
+
+func (c *Controller[request]) reconcile(ctx context.Context, req request, span trace.Span) (result reconcile.Result, err error) {
 	defer func() {
+		const resultKey = attribute.Key("controller.reconcile.result")
 		if r := recover(); r != nil {
+			span.SetAttributes(resultKey.String("panic"))
+			span.SetStatus(codes.Error, "reconciler panicked")
 			ctrlmetrics.ReconcilePanics.WithLabelValues(c.Name).Inc()
 
 			if c.RecoverPanic == nil || *c.RecoverPanic {
@@ -108,12 +134,32 @@ func (c *Controller[request]) Reconcile(ctx context.Context, req request) (_ rec
 					fn(ctx, r)
 				}
 				err = fmt.Errorf("panic: %v [recovered]", r)
+				span.RecordError(err)
 				return
 			}
 
 			log := logf.FromContext(ctx)
 			log.Info(fmt.Sprintf("Observed a panic in reconciler: %v", r))
 			panic(r)
+		}
+		switch {
+		case err != nil:
+			outcome := labelError
+			if errors.Is(err, reconcile.TerminalError(nil)) {
+				outcome = "terminal_error"
+			}
+			span.SetAttributes(resultKey.String(outcome))
+			span.RecordError(err)
+			span.SetStatus(codes.Error, "reconciliation failed")
+		case result.RequeueAfter > 0:
+			span.SetAttributes(
+				resultKey.String(labelRequeueAfter),
+				attribute.Float64("controller.reconcile.requeue_after_seconds", result.RequeueAfter.Seconds()),
+			)
+		case result.Requeue:
+			span.SetAttributes(resultKey.String(labelRequeue))
+		default:
+			span.SetAttributes(resultKey.String(labelSuccess))
 		}
 	}()
 	return c.Do.Reconcile(ctx, req)
@@ -132,7 +178,7 @@ func (c *Controller[request]) Watch(src source.TypedSource[request]) error {
 		return nil
 	}
 
-	c.LogConstructor(nil).Info("Starting EventSource", "source", src)
+	c.LogConstructor(c.ctx, nil).Info("Starting EventSource", "source", src)
 	return src.Start(c.ctx, c.Queue)
 }
 
@@ -181,7 +227,7 @@ func (c *Controller[request]) Start(ctx context.Context) error {
 		// caches.
 		errGroup := &errgroup.Group{}
 		for _, watch := range c.startWatches {
-			log := c.LogConstructor(nil)
+			log := c.LogConstructor(ctx, nil)
 			_, ok := watch.(interface {
 				String() string
 			})
@@ -236,7 +282,7 @@ func (c *Controller[request]) Start(ctx context.Context) error {
 			return err
 		}
 
-		c.LogConstructor(nil).Info("Starting Controller")
+		c.LogConstructor(ctx, nil).Info("Starting Controller")
 
 		// All the watches have been started, we can reset the local slice.
 		//
@@ -245,7 +291,7 @@ func (c *Controller[request]) Start(ctx context.Context) error {
 		c.startWatches = nil
 
 		// Launch workers to process resources
-		c.LogConstructor(nil).Info("Starting workers", "worker count", c.MaxConcurrentReconciles)
+		c.LogConstructor(ctx, nil).Info("Starting workers", "worker count", c.MaxConcurrentReconciles)
 		wg.Add(c.MaxConcurrentReconciles)
 		for i := 0; i < c.MaxConcurrentReconciles; i++ {
 			go func() {
@@ -265,9 +311,9 @@ func (c *Controller[request]) Start(ctx context.Context) error {
 	}
 
 	<-ctx.Done()
-	c.LogConstructor(nil).Info("Shutdown signal received, waiting for all workers to finish")
+	c.LogConstructor(ctx, nil).Info("Shutdown signal received, waiting for all workers to finish")
 	wg.Wait()
-	c.LogConstructor(nil).Info("All workers finished")
+	c.LogConstructor(ctx, nil).Info("All workers finished")
 	return nil
 }
 
@@ -321,17 +367,18 @@ func (c *Controller[request]) reconcileHandler(ctx context.Context, req request,
 		c.updateMetrics(time.Since(reconcileStartTS))
 	}()
 
-	log := c.LogConstructor(&req)
 	reconcileID := uuid.NewUUID()
-
-	log = log.WithValues("reconcileID", string(reconcileID))
-	ctx = logf.IntoContext(ctx, log)
 	ctx = addReconcileID(ctx, reconcileID)
+	ctx, span := c.startReconcileSpan(ctx)
+	defer span.End()
+
+	log := c.LogConstructor(ctx, &req).WithValues("reconcileID", string(reconcileID))
+	ctx = logf.IntoContext(ctx, log)
 
 	// RunInformersAndControllers the syncHandler, passing it the Namespace/Name string of the
 	// resource to be synced.
 	log.V(5).Info("Reconciling")
-	result, err := c.Reconcile(ctx, req)
+	result, err := c.reconcile(ctx, req, span)
 	switch {
 	case err != nil:
 		if errors.Is(err, reconcile.TerminalError(nil)) {
@@ -369,7 +416,7 @@ func (c *Controller[request]) reconcileHandler(ctx context.Context, req request,
 
 // GetLogger returns this controller's logger.
 func (c *Controller[request]) GetLogger() logr.Logger {
-	return c.LogConstructor(nil)
+	return c.LogConstructor(context.Background(), nil)
 }
 
 // updateMetrics updates prometheus metrics within the controller.

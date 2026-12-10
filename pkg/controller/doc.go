@@ -14,4 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 */
 
+// Package controller runs typed reconcilers.
+//
+// Each reconciliation creates a controller.reconcile span under the span in its
+// context, if present. The reconciler receives the new span in its context, so
+// instrumented calls made by the reconciler can join the same trace.
+//
+// Applications can configure an OpenTelemetry SDK and exporter through the
+// global tracer provider or set TracerProvider in [TypedOptions].
 package controller

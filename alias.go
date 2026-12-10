@@ -29,6 +29,8 @@ type Reconciler[request comparable] = reconcile.TypedReconciler[request]
 
 type ReconcilerFunc[request comparable] = reconcile.TypedFunc[request]
 
+// Options configures a controller. Set TracerProvider to use a specific
+// OpenTelemetry provider. By default, the controller uses the global provider.
 type Options[request comparable] = controller.TypedOptions[request]
 
 var (

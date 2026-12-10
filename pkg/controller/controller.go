@@ -23,6 +23,8 @@ import (
 
 	"github.com/go-logr/logr"
 	"go.linka.cloud/grpc-toolkit/logger"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/trace"
 	"k8s.io/client-go/util/workqueue"
 
 	"go.linka.cloud/protodb-controller/pkg/internal/controller"
@@ -74,9 +76,14 @@ type TypedOptions[request comparable] struct {
 	// Only use a custom NewQueue if you know what you are doing.
 	NewQueue func(controllerName string, rateLimiter workqueue.TypedRateLimiter[request]) workqueue.TypedRateLimitingInterface[request]
 
-	// LogConstructor is used to construct a logger used for this controller and passed
-	// to each reconciliation via the context field.
-	LogConstructor func(request *request) logr.Logger
+	// LogConstructor builds the logger for controller operations. The context
+	// contains the active reconciliation span when building a logger for a request.
+	// The request is nil for controller lifecycle logs and GetLogger.
+	LogConstructor func(ctx context.Context, request *request) logr.Logger
+
+	// TracerProvider creates reconciliation spans. If nil, the controller uses
+	// the global OpenTelemetry tracer provider.
+	TracerProvider trace.TracerProvider
 }
 
 // TypedController implements an API.
@@ -117,7 +124,7 @@ func NewTypedUnmanaged[request comparable](name string, options TypedOptions[req
 		log := logger.StandardLogger().Logr().WithValues(
 			"controller", name,
 		)
-		options.LogConstructor = func(in *request) logr.Logger {
+		options.LogConstructor = func(context.Context, *request) logr.Logger {
 			return log
 		}
 	}
@@ -143,6 +150,10 @@ func NewTypedUnmanaged[request comparable](name string, options TypedOptions[req
 		}
 	}
 
+	if options.TracerProvider == nil {
+		options.TracerProvider = otel.GetTracerProvider()
+	}
+
 	// Create controller with dependencies set
 	return &controller.Controller[request]{
 		Do:                      options.Reconciler,
@@ -152,6 +163,7 @@ func NewTypedUnmanaged[request comparable](name string, options TypedOptions[req
 		CacheSyncTimeout:        options.CacheSyncTimeout,
 		Name:                    name,
 		LogConstructor:          options.LogConstructor,
+		Tracer:                  options.TracerProvider.Tracer("go.linka.cloud/protodb-controller"),
 		RecoverPanic:            options.RecoverPanic,
 		LeaderElected:           options.NeedLeaderElection,
 	}, nil

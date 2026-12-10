@@ -61,10 +61,10 @@ func New[T any, PT Message[T], K comparable](name string, rw ReadWatcher[T, PT],
 		return nil, errors.New("fn is required")
 	}
 	if options.LogConstructor == nil {
-		options.LogConstructor = func(in *K) logr.Logger {
+		options.LogConstructor = func(_ context.Context, in *K) logr.Logger {
 			log := logger.StandardLogger().Logr().WithValues("controller", name)
 			if in != nil {
-				log = log.WithValues("key", fmt.Sprintf("%s/%s", t, *in))
+				log = log.WithValues("key", fmt.Sprintf("%s/%v", t, *in))
 			}
 			return log
 		}

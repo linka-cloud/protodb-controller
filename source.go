@@ -44,7 +44,7 @@ type src[T any, PT Message[T], K comparable] struct {
 
 func (s *src[T, PT, K]) String() string {
 	var z PT
-	return fmt.Sprintf("protodb/%rw", z.ProtoReflect().Descriptor().FullName())
+	return fmt.Sprintf("protodb/%s", z.ProtoReflect().Descriptor().FullName())
 }
 
 func (s *src[T, PT, K]) Sync() {
